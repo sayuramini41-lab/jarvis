@@ -308,6 +308,22 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             return
         }
         val cmd = Router.route(text)
+        if (cmd == Cmd.Bye || !aiAvailable()) runCmd(cmd) else askAi(text, cmd)
+    }
+
+    private fun prefsKey(): String =
+        getSharedPreferences("jarvis", MODE_PRIVATE).getString("gemini_key", "") ?: ""
+
+    /** Internet + Gemini key present -> Gemini understands everything. Otherwise the offline rules do. */
+    private fun aiAvailable(): Boolean = prefsKey().isNotEmpty() && actions.online()
+
+    private fun unknownText(): String = when {
+        prefsKey().isEmpty() -> "ඒක මට තේරුණේ නෑ. Online AI පාවිච්චි කරන්න ⚙ > Gemini API key එකක් දාන්න. නැත්නම් 'උදව්' කියන්න."
+        !actions.online() -> "ඒක මට තේරුණේ නෑ, Internet නැති නිසා AI එකට යන්නත් බෑ. 'උදව්' කියලා කියන්න."
+        else -> "ඒක මට තේරුණේ නෑ. 'උදව්' කියලා කියන්න."
+    }
+
+    private fun runCmd(cmd: Cmd) {
         when (cmd) {
             Cmd.Bye -> {
                 convo = false
@@ -316,43 +332,47 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             }
             is Cmd.WaSend -> waSendFlow(cmd.to, cmd.text)
             is Cmd.WaReply -> waReplyFlow(cmd.text)
-            Cmd.Unknown -> askAi(text)
+            Cmd.Unknown -> reply(Actions.Reply(unknownText()))
             else -> actions.run(cmd) { reply(it) }
         }
     }
 
-    /** Offline rules did not understand -> online Gemini (if key + internet), else a polite fallback. */
-    private fun askAi(text: String) {
-        val key = getSharedPreferences("jarvis", MODE_PRIVATE).getString("gemini_key", "") ?: ""
-        if (key.isEmpty()) {
-            reply(Actions.Reply("ඒක මට තේරුණේ නෑ. Online AI පාවිච්චි කරන්න ⚙ > Gemini API key එකක් දාන්න. නැත්නම් 'උදව්' කියන්න."))
-            return
+    /** Gemini's "CMD:" line. WhatsApp: WA_SEND|name|text, WA_READ, WA_REPLY|text. Others go through the rules. */
+    private fun parseAiCmd(line: String): Cmd {
+        val parts = line.split("|", limit = 3).map { it.trim() }
+        return when (parts[0].uppercase()) {
+            "WA_SEND" -> Cmd.WaSend(parts.getOrElse(1) { "" }, parts.getOrNull(2)?.ifEmpty { null })
+            "WA_READ" -> Cmd.WaRead
+            "WA_REPLY" -> Cmd.WaReply(parts.getOrNull(1)?.ifEmpty { null })
+            else -> Router.route(line)
         }
-        if (!actions.online()) {
-            reply(Actions.Reply("ඒක මට තේරුණේ නෑ, Internet නැති නිසා AI එකට යන්නත් බෑ. 'උදව්' කියලා කියන්න."))
-            return
-        }
-        append("☁️ AI එකෙන් අහනවා...", MUTED)
+    }
+
+    /** Online: Gemini decides. If it fails, fall back to the offline rules result. */
+    private fun askAi(text: String, rulesCmd: Cmd) {
+        append("☁️ AI...", MUTED)
         hud.state = 2
         hud.label = "THINKING"
-        Ai.ask(key, text) { ans ->
+        Ai.ask(prefsKey(), text) { ans ->
             hud.state = 0
             hud.label = "READY"
-            when {
-                ans == null -> reply(Actions.Reply("AI එකට සම්බන්ධ වෙන්න බැරි වුණා"))
-                ans.startsWith("ERR:429") -> reply(Actions.Reply("AI limit එක ඉවරයි වගේ, පොඩ්ඩක් ඉඳලා ආයෙ try කරන්න. (${ans.removePrefix("ERR:")})"))
-                ans.startsWith("ERR:") -> reply(Actions.Reply("AI error: ${ans.removePrefix("ERR:")}"))
-                ans.startsWith("CMD:", ignoreCase = true) -> {
-                    val line = ans.substring(4).trim()
-                    val c = Router.route(line)
-                    if (c == Cmd.Unknown) {
-                        reply(Actions.Reply("ඒක කරන්න මට බැරි වුණා"))
-                    } else {
-                        append("☁️ → $line", MUTED)
-                        actions.run(c) { reply(it) }
-                    }
+            if (ans == null || ans.startsWith("ERR:")) {
+                append("⚠️ AI වැඩ කළේ නෑ (${ans?.removePrefix("ERR:") ?: "network"}). Offline rules වලින් try කරනවා.", MUTED)
+                runCmd(rulesCmd)
+                return@ask
+            }
+            val line = ans.lines().map { it.trim() }.firstOrNull { it.startsWith("CMD:", ignoreCase = true) }
+            if (line != null) {
+                val body = line.substring(4).trim()
+                val c = parseAiCmd(body)
+                if (c == Cmd.Unknown) {
+                    runCmd(rulesCmd)
+                } else {
+                    append("☁️ → $body", MUTED)
+                    runCmd(c)
                 }
-                else -> reply(Actions.Reply(ans))
+            } else {
+                reply(Actions.Reply(ans))
             }
         }
     }
