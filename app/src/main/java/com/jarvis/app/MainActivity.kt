@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -62,6 +63,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private var sinhalaMode = true
     private var convo = false
     private var emptyTurns = 0
+    private var handsFree = false
+    private var sessionUntil = 0L
+    private var errStreak = 0
+    private lateinit var handsBtn: Button
     private var pending: ((String) -> Unit)? = null
     private val logText = SpannableStringBuilder()
 
@@ -153,6 +158,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         row2.addView(langBtn, lp())
         convoBtn = btn("🔁", 22f).apply { setOnClickListener { toggleConvo() } }
         row2.addView(convoBtn, lp())
+        handsBtn = btn("👂", 22f).apply { setOnClickListener { toggleHandsFree() } }
+        row2.addView(handsBtn, lp())
         row2.addView(btn("⚙", 22f).apply { setOnClickListener { openMenu() } }, lp())
         root.addView(row2, LinearLayout.LayoutParams(MATCH, WRAP))
 
@@ -176,7 +183,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     override fun onPause() {
         resumed = false
-        stopVoice()
+        if (!handsFree) stopVoice()
         super.onPause()
     }
 
@@ -239,8 +246,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     /** After JARVIS finishes (or cannot) speak: keep listening if a question is pending or conversation mode is on. */
     private fun afterSpeech() {
-        if ((pending != null || convo) && resumed) {
-            ui.postDelayed({ if (resumed && !listening) startVoice() }, 350)
+        if (handsFree && sessionUntil != 0L) sessionUntil = System.currentTimeMillis() + 12000
+        if ((pending != null || convo || handsFree) && (resumed || handsFree)) {
+            ui.postDelayed({ if ((resumed || handsFree) && !listening) startVoice() }, 350)
         }
     }
 
@@ -308,7 +316,15 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             return
         }
         val cmd = Router.route(text)
-        if (cmd == Cmd.Bye || !aiAvailable()) runCmd(cmd) else askAi(text, cmd)
+        if (cmd == Cmd.Bye || isSimple(cmd) || !aiAvailable()) runCmd(cmd) else askAi(text, cmd)
+    }
+
+    /** Clear, deterministic commands run instantly from the offline rules (no AI round trip). */
+    private fun isSimple(cmd: Cmd): Boolean = when (cmd) {
+        Cmd.Camera, is Cmd.Torch, is Cmd.OpenSettings, Cmd.Battery, Cmd.Time, Cmd.DateToday,
+        is Cmd.Volume, is Cmd.Media, is Cmd.Alarm, is Cmd.Timer, Cmd.Weather, Cmd.News,
+        Cmd.Help, Cmd.Greeting -> true
+        else -> false
     }
 
     private fun prefsKey(): String =
@@ -411,9 +427,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 return
             }
             emptyTurns = 0
-            val pick = if (pending != null) list[0]
-            else (list.firstOrNull { Router.route(it) != Cmd.Unknown } ?: list[0])
-            handle(pick)
+            errStreak = 0
+            onHeard(list)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -433,6 +448,24 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     private fun onVoiceError(e: Int) {
+        if (handsFree && pending == null) {
+            when (e) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    errStreak = 0
+                    ui.postDelayed({ if (handsFree && !listening) startVoice() }, 250)
+                }
+                else -> {
+                    errStreak++
+                    if (errStreak > 8) {
+                        setHandsFree(false)
+                        append("👂 Hands-free නැවැත්තුවා: ${errText(e)}", MUTED)
+                    } else {
+                        ui.postDelayed({ if (handsFree && !listening) startVoice() }, 1200)
+                    }
+                }
+            }
+            return
+        }
         when (e) {
             SpeechRecognizer.ERROR_CLIENT -> {}
             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
@@ -463,6 +496,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 append(errText(e), MUTED)
             }
         }
+        if (handsFree) ui.postDelayed({ if (handsFree && !listening) startVoice() }, 500)
     }
 
     private fun startVoice() {
@@ -491,9 +525,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             // long sentences / messages: wait longer before deciding the speaker has finished
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
+            // commands: short silence = fast answer; dictating a message: wait longer
+            val dictating = pending != null
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (dictating) 2500L else 1400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (dictating) 2000L else 1000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
             if (!actions.online()) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
         r.cancel()
@@ -539,6 +575,115 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         handle(list.firstOrNull { Router.route(it) != Cmd.Unknown } ?: list[0])
     }
 
+    // ---------- hands-free / wake word ----------
+
+    private val WAKE_SI = listOf("ජාර්විස්", "ජාවිස්", "ජාර්වීස්", "ජාවීස්", "ජාර්විස", "ජාවිස")
+
+    /** Returns the text after the wake word ("" if only the wake word), or null if there is no wake word. */
+    private fun findWake(raw: String): String? {
+        val low = raw.lowercase()
+        for (w in WAKE_SI) {
+            val i = low.indexOf(w)
+            if (i >= 0) return low.substring(i + w.length).trim()
+        }
+        val toks = low.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        for ((i, t) in toks.withIndex()) {
+            val c = t.trim(',', '.', '!', '?')
+            if (c.length in 5..8 && c.all { it.code < 128 } && c[0] in "jgdyt" && Router.lev(c, "jarvis") <= 2) {
+                return toks.drop(i + 1).joinToString(" ")
+            }
+        }
+        return null
+    }
+
+    private fun pickBest(list: List<String>): String =
+        if (pending != null) list[0] else (list.firstOrNull { Router.route(it) != Cmd.Unknown } ?: list[0])
+
+    private fun beep() {
+        try {
+            val tg = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 80)
+            tg.startTone(android.media.ToneGenerator.TONE_PROP_ACK, 150)
+            ui.postDelayed({ tg.release() }, 500)
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Result of a recognition: in hands-free mode only text after "Hey JARVIS" (or during an active session) is used. */
+    private fun onHeard(list: List<String>) {
+        if (!handsFree || pending != null) {
+            handle(pickBest(list))
+            return
+        }
+        val now = System.currentTimeMillis()
+        for (cand in list) {
+            val rest = findWake(cand) ?: continue
+            sessionUntil = now + 15000
+            if (rest.isBlank()) {
+                beep()
+                append("👂 ඔව්, කියන්න...", MUTED)
+                ui.postDelayed({ if (!listening) startVoice() }, 200)
+            } else {
+                handle(rest)
+            }
+            return
+        }
+        if (now < sessionUntil) {
+            sessionUntil = now + 15000
+            handle(pickBest(list))
+            return
+        }
+        ui.postDelayed({ if (!listening) startVoice() }, 150)
+    }
+
+    private fun setHandsFree(on: Boolean) {
+        handsFree = on
+        handsBtn.background = pill(if (on) CYAN else Color.parseColor("#0B1B2B"), CYAN)
+        handsBtn.setTextColor(if (on) BG else CYAN)
+        if (!on) {
+            KeepAlive.onStop = null
+            stopService(Intent(this, KeepAliveService::class.java))
+            stopVoice()
+        }
+    }
+
+    private fun toggleHandsFree() {
+        if (handsFree) {
+            setHandsFree(false)
+            append("👂 Hands-free OFF", MUTED)
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS), REQ_PERM)
+            append("🎙 Mic permission දීලා ආයෙ 👂 ඔබන්න", MUTED)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_PERM)
+        }
+        try {
+            startForegroundService(Intent(this, KeepAliveService::class.java))
+        } catch (e: Exception) {
+            append("⚠️ Background service පටන් ගන්න බැරි වුණා: ${e.message}", MUTED)
+            return
+        }
+        KeepAlive.onStop = {
+            runOnUiThread {
+                setHandsFree(false)
+                append("👂 Hands-free OFF (notification එකෙන්)", MUTED)
+            }
+        }
+        sessionUntil = 0L
+        errStreak = 0
+        setHandsFree(true)
+        append("👂 Hands-free ON. Phone එක background එකේ තිබුණත් 'Hey JARVIS' / 'ජාර්විස්' කියලා commands කියන්න. Notification එකේ Stop එකෙන් නවත්තන්න.", MUTED)
+        if (!Settings.canDrawOverlays(this)) {
+            append("ℹ️ Background එකේදී camera/app open වෙන්න ⚙ > 'Display over other apps' JARVIS ට දෙන්න.", MUTED)
+        }
+        if (!listening) startVoice()
+    }
+
     // ---------- settings menu ----------
 
     private fun openSettings(action: String, note: String? = null) {
@@ -556,7 +701,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             "♿ Message auto-send (Accessibility)",
             "🔊 Sinhala voice (TTS)",
             "🔑 Gemini API key",
-            "🎙 Mic / Contacts permissions"
+            "🎙 Mic / Contacts permissions",
+            "🪟 Background වල app open කරන්න (Display over other apps)",
+            "🔋 Battery: Unrestricted (background වල නොනැවතී ඉන්න)"
         )
         AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
             .setTitle("JARVIS settings")
@@ -567,6 +714,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                     1 -> openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS, "Downloaded apps > JARVIS on කරන්න. $restricted")
                     2 -> openSettings("com.android.settings.TTS_SETTINGS")
                     3 -> askKey()
+                    5 -> openSettings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "JARVIS තෝරලා on කරන්න.")
+                    6 -> openSettings(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS, "JARVIS ට Unrestricted / Not optimized දෙන්න.")
                     4 -> requestPermissions(
                         arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS), REQ_PERM
                     )
@@ -594,7 +743,16 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             .show()
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (handsFree) moveTaskToBack(true) else super.onBackPressed()
+    }
+
     override fun onDestroy() {
+        if (handsFree) {
+            KeepAlive.onStop = null
+            stopService(Intent(this, KeepAliveService::class.java))
+        }
         sr?.destroy()
         if (::tts.isInitialized) {
             tts.stop()
