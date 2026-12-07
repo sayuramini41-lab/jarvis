@@ -24,6 +24,10 @@ sealed class Cmd {
     object News : Cmd()
     object Help : Cmd()
     object Greeting : Cmd()
+    data class WaSend(val to: String, val text: String?) : Cmd()
+    object WaRead : Cmd()
+    data class WaReply(val text: String?) : Cmd()
+    object Bye : Cmd()
     object Unknown : Cmd()
 }
 
@@ -137,9 +141,76 @@ object Router {
         return Pair(h, m)
     }
 
+    // ---------- WhatsApp helpers ----------
+    private val WA_NAMES = setOf("whatsapp", "watsapp", "whatsap", "වට්ස්ඇප්", "වට්සැප්", "වට්ස්අප්")
+    private val WA_MARK = setOf("ta", "to", "ට")
+    private val WA_LEAD = WA_NAMES + setOf(
+        "jarvis", "javis", "hey", "hi", "please", "pls", "send", "yawanna", "yewwa", "message", "massage",
+        "msg", "text", "මැසේජ්", "පණිවිඩයක්", "පණිවිඩය", "eke", "ekeh", "ek", "eka", "ekak", "ekata", "ekat",
+        "එකේ", "එකක්", "එක", "reply", "රිප්ලයි", "pilituru", "පිළිතුරු", "karanna", "කරන්න", "mata", "මට",
+        "kiyala", "kiyal", "කියලා", "saying", "say", "that", "a", "an", "the", "one"
+    )
+    private val WA_TRAIL = setOf(
+        "kiyala", "kiyal", "කියලා", "yawanna", "yawan", "යවන්න", "send", "karanna", "karann", "කරන්න",
+        "ewanna", "එවන්න", "kiyanna", "pls", "please", "danna", "දාන්න", "eka", "ekak", "reply",
+        "whatsapp", "message", "msg"
+    )
+    private val WA_TEXT_LEAD = setOf("kiyala", "kiyal", "කියලා", "saying", "say", "that", "message", "msg")
+
+    /** "kamal ta hello kiyala yawanna" -> ("kamal", "hello"). */
+    private fun waParse(c: Ctx): Pair<String, String> {
+        val numRe = Regex("\\+?\\d[\\d ]{7,}\\d")
+        val num = numRe.find(c.text)?.value?.replace(" ", "")
+        val tokens = (if (num != null) numRe.replace(c.text, " ") else c.text)
+            .split(" ").filter { it.isNotEmpty() }
+        val mi = tokens.indexOfFirst { it in WA_MARK }
+        var to: String
+        var rest: List<String>
+        if (num != null) {
+            to = num
+            rest = (if (mi >= 0) tokens.drop(mi + 1) else tokens).dropWhile { it in WA_LEAD || it in WA_MARK }
+        } else if (mi >= 0) {
+            val before = tokens.take(mi).filter { it !in WA_LEAD }
+            val after = tokens.drop(mi + 1)
+            if (before.isNotEmpty()) {
+                to = before.joinToString(" ")
+                rest = after
+            } else {
+                val a2 = after.dropWhile { it in WA_LEAD }
+                to = a2.firstOrNull() ?: ""
+                rest = a2.drop(1)
+            }
+        } else {
+            val a = tokens.dropWhile { it in WA_LEAD }
+            to = a.firstOrNull() ?: ""
+            rest = a.drop(1)
+            if (to.length > 1 && to.last() == 'ට') to = to.dropLast(1)
+        }
+        rest = rest.dropWhile { it in WA_TEXT_LEAD }.dropLastWhile { it in WA_TRAIL }
+        return Pair(to, rest.joinToString(" "))
+    }
+
+    private fun waReplyText(c: Ctx): String =
+        c.tokens.dropWhile { it in WA_LEAD || it in WA_MARK }.dropLastWhile { it in WA_TRAIL }.joinToString(" ")
+
     fun route(input: String): Cmd {
         val c = Ctx(norm(input))
         if (c.text.isEmpty()) return Cmd.Unknown
+
+        // ---- WhatsApp (send / read / reply) ----
+        val waName = c.has("whatsapp", "watsapp", "whatsap", "වට්ස්ඇප්", "වට්සැප්", "වට්ස්අප්")
+        if (c.has("reply", "රිප්ලයි", "pilituru", "පිළිතුරු")) return Cmd.WaReply(waReplyText(c))
+        if (waName) {
+            val sendVerb = c.has("send", "yawanna", "yawan", "yewwa", "ewanna", "එවන්න", "යවන්න")
+            val readVerb = c.has("read", "kiyawanna", "කියවන්න", "balanna", "බලන්න", "unread", "inbox", "ආපු", "new")
+            val msgWord = c.has("message", "messages", "massage", "msg", "මැසේජ්", "පණිවිඩ")
+            val hasMark = c.tokens.any { it in WA_MARK }
+            if (sendVerb || (msgWord && hasMark)) {
+                val (to, text) = waParse(c)
+                return Cmd.WaSend(to, text)
+            }
+            if (readVerb || msgWord) return Cmd.WaRead
+        }
 
         // ---- Timer / Alarm ----
         if (c.has("timer", "ටයිමර්")) {
@@ -253,6 +324,8 @@ object Router {
             val q = query(c)
             if (q.isNotEmpty()) return Cmd.OpenApp(q)
         }
+
+        if (c.has("bye", "goodbye", "ඉවරයි", "ස්තූතියි", "ස්තුතියි")) return Cmd.Bye
 
         // ---- Help / greeting ----
         if (c.has("help", "udaw", "udaw", "උදව්", "commands", "menu", "ඔයාට මොනවද")) return Cmd.Help

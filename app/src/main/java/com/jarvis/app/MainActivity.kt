@@ -1,15 +1,26 @@
 package com.jarvis.app
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
-import android.view.Gravity
+import android.speech.tts.UtteranceProgressListener
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -25,52 +36,95 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
     private val REQ_VOICE = 101
+    private val REQ_PERM = 102
+
+    private val CYAN = Color.parseColor("#22D3EE")
+    private val BG = Color.parseColor("#05080F")
+    private val USERC = Color.parseColor("#7DD3FC")
+    private val MUTED = Color.parseColor("#7A869A")
+    private val ui = Handler(Looper.getMainLooper())
 
     private lateinit var tts: TextToSpeech
     private lateinit var actions: Actions
+    private lateinit var hud: HudView
     private lateinit var log: TextView
+    private lateinit var live: TextView
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
     private lateinit var langBtn: Button
+    private lateinit var convoBtn: Button
 
+    private var sr: SpeechRecognizer? = null
+    private var listening = false
+    private var resumed = false
     private var ttsReady = false
     private var sinhalaTts = false
     private var sinhalaMode = true
+    private var convo = false
+    private var emptyTurns = 0
+    private var pending: ((String) -> Unit)? = null
+    private val logText = SpannableStringBuilder()
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    private fun pill(fill: Int, stroke: Int) = GradientDrawable().apply {
+        cornerRadius = dp(26).toFloat()
+        setColor(fill)
+        setStroke(dp(1), stroke)
+    }
+
+    private fun btn(label: String, size: Float = 20f): Button = Button(this).apply {
+        text = label
+        textSize = size
+        isAllCaps = false
+        setTextColor(CYAN)
+        background = pill(Color.parseColor("#0B1B2B"), CYAN)
+    }
+
+    private fun lp(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(0, dp(56), 1f).apply { setMargins(dp(3), dp(6), dp(3), 0) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.statusBarColor = BG
+        window.navigationBarColor = BG
         actions = Actions(this)
-        tts = TextToSpeech(this, this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0B1220"))
-            setPadding(dp(16), dp(36), dp(16), dp(16))
+            setBackgroundColor(BG)
+            setPadding(dp(14), dp(28), dp(14), dp(10))
         }
 
-        root.addView(TextView(this).apply {
-            text = "JARVIS"
-            textSize = 28f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#4FC3F7"))
-        })
+        hud = HudView(this)
+        hud.setOnClickListener { if (listening) stopVoice() else startVoice() }
+        hud.setOnLongClickListener {
+            toggleConvo()
+            true
+        }
+        root.addView(hud, LinearLayout.LayoutParams(MATCH, dp(250)))
 
         log = TextView(this).apply {
-            textSize = 16f
+            textSize = 15f
             setTextColor(Color.WHITE)
             setLineSpacing(0f, 1.15f)
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(dp(2), dp(6), dp(2), dp(6))
         }
         scroll = ScrollView(this).apply { addView(log) }
         root.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
-        // text input row
+        live = TextView(this).apply {
+            textSize = 14f
+            setTypeface(typeface, Typeface.ITALIC)
+            setTextColor(MUTED)
+            setPadding(dp(2), 0, dp(2), dp(4))
+        }
+        root.addView(live, LinearLayout.LayoutParams(MATCH, WRAP))
+
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         input = EditText(this).apply {
             hint = "මෙතන type කරන්න..."
-            setHintTextColor(Color.parseColor("#7A869A"))
+            setHintTextColor(MUTED)
             setTextColor(Color.WHITE)
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEND
@@ -84,78 +138,158 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             }
         }
         row.addView(input, LinearLayout.LayoutParams(0, WRAP, 1f))
-        row.addView(Button(this).apply {
-            text = "යවන්න"
-            setOnClickListener { sendTyped() }
-        })
+        row.addView(btn("➤").apply { setOnClickListener { sendTyped() } }, LinearLayout.LayoutParams(dp(64), dp(48)))
         root.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        // mic + language + tts settings
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        row2.addView(Button(this).apply {
-            text = "🎤"
-            textSize = 24f
-            setOnClickListener { startVoice() }
-        }, LinearLayout.LayoutParams(0, dp(64), 1f))
-        langBtn = Button(this).apply {
-            text = "සිං"
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(btn("🎤", 24f).apply { setOnClickListener { if (listening) stopVoice() else startVoice() } }, lp())
+        langBtn = btn("සිං", 18f).apply {
             setOnClickListener {
                 sinhalaMode = !sinhalaMode
                 text = if (sinhalaMode) "සිං" else "EN"
-                append("⚙️ Voice language: " + if (sinhalaMode) "සිංහල" else "English")
+                append("⚙️ Voice language: " + if (sinhalaMode) "සිංහල" else "English", MUTED)
             }
         }
-        row2.addView(langBtn, LinearLayout.LayoutParams(WRAP, dp(64)))
-        row2.addView(Button(this).apply {
-            text = "🔊"
-            setOnClickListener {
-                try {
-                    startActivity(Intent("com.android.settings.TTS_SETTINGS"))
-                } catch (e: Exception) {
-                    append("⚠️ TTS settings open කරන්න බැරි වුණා. Settings > Text-to-speech බලන්න.")
-                }
-            }
-        }, LinearLayout.LayoutParams(WRAP, dp(64)))
-        row2.addView(Button(this).apply {
-            text = "🔑"
-            setOnClickListener { askKey() }
-        }, LinearLayout.LayoutParams(WRAP, dp(64)))
+        row2.addView(langBtn, lp())
+        convoBtn = btn("🔁", 22f).apply { setOnClickListener { toggleConvo() } }
+        row2.addView(convoBtn, lp())
+        row2.addView(btn("⚙", 22f).apply { setOnClickListener { openMenu() } }, lp())
         root.addView(row2, LinearLayout.LayoutParams(MATCH, WRAP))
 
         setContentView(root)
-        append("🤖 ආයුබෝවන්! මම JARVIS. මයික් බටන් එක ඔබලා කතා කරන්න, නැත්නම් type කරන්න. 'උදව්' කියලා කිව්වොත් මට පුළුවන් දේවල් කියන්නම්.")
+
+        tts = TextToSpeech(this, this)
+        append(
+            "🤖 ආයුබෝවන්! මම JARVIS.\nරවුම touch කරලා (හෝ 🎤) කතා කරන්න. රවුම long-press / 🔁 = Conversation mode. 'උදව්' කියන්න.",
+            Color.WHITE
+        )
+
+        val need = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS)
+            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), REQ_PERM)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+    }
+
+    override fun onPause() {
+        resumed = false
+        stopVoice()
+        super.onPause()
     }
 
     override fun onInit(status: Int) {
         if (status != TextToSpeech.SUCCESS) {
-            append("⚠️ Text-to-speech පටන් ගන්න බැරි වුණා.")
+            append("⚠️ Text-to-speech පටන් ගන්න බැරි වුණා.", MUTED)
             return
         }
         ttsReady = true
+        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {
+                runOnUiThread {
+                    hud.state = 3
+                    hud.label = "SPEAKING"
+                }
+            }
+
+            override fun onDone(utteranceId: String?) {
+                runOnUiThread { speakingDone() }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                runOnUiThread { speakingDone() }
+            }
+        })
         val r = tts.setLanguage(Locale("si", "LK"))
         sinhalaTts = r >= TextToSpeech.LANG_AVAILABLE
         if (!sinhalaTts) {
-            append("⚠️ Sinhala TTS voice එක නෑ. 🔊 බටන් එකෙන් Google TTS > Install voice data > Sinhala (Sri Lanka) download කරන්න. ඒ වෙනකම් JARVIS කතා කරන්නේ නෑ, ලියලා පෙන්නනවා විතරයි.")
+            append("⚠️ Sinhala TTS voice එක නෑ. ⚙ > Sinhala voice (TTS) > Install voice data > Sinhala (Sri Lanka) download කරන්න. ඒ වෙනකම් JARVIS ලියලා පෙන්නනවා විතරයි.", MUTED)
         }
     }
 
-    private fun append(s: String) {
-        log.append(s + "\n\n")
+    // ---------- log ----------
+
+    private fun append(s: String, color: Int = Color.WHITE) {
+        val start = logText.length
+        logText.append(s).append("\n\n")
+        logText.setSpan(ForegroundColorSpan(color), start, start + s.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        log.text = logText
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
+    // ---------- speaking ----------
+
     private fun speak(r: Actions.Reply) {
-        if (!ttsReady) return
-        if (r.english) {
-            tts.setLanguage(Locale.US)
-        } else {
-            if (!sinhalaTts) return
-            tts.setLanguage(Locale("si", "LK"))
+        var spoke = false
+        if (ttsReady && (r.english || sinhalaTts)) {
+            tts.setLanguage(if (r.english) Locale.US else Locale("si", "LK"))
+            spoke = tts.speak(r.text.take(3500), TextToSpeech.QUEUE_FLUSH, null, "jarvis") == TextToSpeech.SUCCESS
         }
-        tts.speak(r.text, TextToSpeech.QUEUE_FLUSH, null, "jarvis")
+        if (!spoke) afterSpeech()
+    }
+
+    private fun speakingDone() {
+        hud.state = 0
+        hud.label = "READY"
+        afterSpeech()
+    }
+
+    /** After JARVIS finishes (or cannot) speak: keep listening if a question is pending or conversation mode is on. */
+    private fun afterSpeech() {
+        if ((pending != null || convo) && resumed) {
+            ui.postDelayed({ if (resumed && !listening) startVoice() }, 350)
+        }
+    }
+
+    private fun reply(r: Actions.Reply) {
+        append("🤖 ${r.text}", Color.WHITE)
+        speak(r)
+    }
+
+    // ---------- conversation / flows ----------
+
+    private fun updateConvoBtn() {
+        convoBtn.background = pill(if (convo) CYAN else Color.parseColor("#0B1B2B"), CYAN)
+        convoBtn.setTextColor(if (convo) BG else CYAN)
+    }
+
+    private fun toggleConvo() {
+        convo = !convo
+        emptyTurns = 0
+        updateConvoBtn()
+        append(
+            if (convo) "🔁 Conversation mode ON. JARVIS උත්තර දීලා ඉවර වුණාම ආයෙ ඇහුම්කන් දෙනවා. නවත්තන්න 'bye' කියන්න."
+            else "🔁 Conversation mode OFF",
+            MUTED
+        )
+        if (convo && !listening) startVoice()
+    }
+
+    private fun ask(q: String, cb: (String) -> Unit) {
+        pending = cb
+        reply(Actions.Reply(q))
+    }
+
+    private fun isCancel(t: String): Boolean =
+        t.trim().lowercase() in setOf("cancel", "epa", "එපා", "stop", "nawattanna", "අවලංගු")
+
+    private fun waSendFlow(to: String, text: String?) {
+        when {
+            to.isEmpty() -> ask("කාටද message එක යවන්න ඕනේ?") { ans -> waSendFlow(ans.trim().trimEnd('.'), text) }
+            text.isNullOrEmpty() -> ask("$to ට මොනවද යවන්න ඕනේ?") { ans -> waSendFlow(to, ans) }
+            else -> actions.run(Cmd.WaSend(to, text)) { reply(it) }
+        }
+    }
+
+    private fun waReplyFlow(text: String?) {
+        if (text.isNullOrEmpty()) {
+            ask("මොනවද reply කරන්න ඕනේ?") { ans -> waReplyFlow(ans) }
+        } else {
+            actions.run(Cmd.WaReply(text)) { reply(it) }
+        }
     }
 
     private fun sendTyped() {
@@ -165,46 +299,56 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         handle(t)
     }
 
-    private fun prefs() = getSharedPreferences("jarvis", MODE_PRIVATE)
-
-    private fun reply(r: Actions.Reply) {
-        append("🤖 ${r.text}")
-        speak(r)
-    }
-
     private fun handle(text: String) {
-        append("🗣 $text")
-        val cmd = Router.route(text)
-        if (cmd != Cmd.Unknown) {
-            actions.run(cmd) { reply(it) }
+        append("🗣 $text", USERC)
+        val p = pending
+        if (p != null) {
+            pending = null
+            if (isCancel(text)) reply(Actions.Reply("හරි, අවලංගු කළා")) else p(text)
             return
         }
-        askAi(text)
+        val cmd = Router.route(text)
+        when (cmd) {
+            Cmd.Bye -> {
+                convo = false
+                updateConvoBtn()
+                reply(Actions.Reply("හරි, ආයුබෝවන්!"))
+            }
+            is Cmd.WaSend -> waSendFlow(cmd.to, cmd.text)
+            is Cmd.WaReply -> waReplyFlow(cmd.text)
+            Cmd.Unknown -> askAi(text)
+            else -> actions.run(cmd) { reply(it) }
+        }
     }
 
     /** Offline rules did not understand -> online Gemini (if key + internet), else a polite fallback. */
     private fun askAi(text: String) {
-        val key = prefs().getString("gemini_key", "") ?: ""
+        val key = getSharedPreferences("jarvis", MODE_PRIVATE).getString("gemini_key", "") ?: ""
         if (key.isEmpty()) {
-            reply(Actions.Reply("ඒක මට තේරුණේ නෑ. Online AI පාවිච්චි කරන්න 🔑 බටන් එකෙන් Gemini key එකක් දාන්න. නැත්නම් 'උදව්' කියන්න."))
+            reply(Actions.Reply("ඒක මට තේරුණේ නෑ. Online AI පාවිච්චි කරන්න ⚙ > Gemini API key එකක් දාන්න. නැත්නම් 'උදව්' කියන්න."))
             return
         }
         if (!actions.online()) {
-            reply(Actions.Reply("ඒක මට තේරුණේ නෑ, Internet නැති නිසා AI එකට යන්නත් බෑ. 'උදව්' කියලා කියන්න, මට පුළුවන් දේවල් කියන්නම්."))
+            reply(Actions.Reply("ඒක මට තේරුණේ නෑ, Internet නැති නිසා AI එකට යන්නත් බෑ. 'උදව්' කියලා කියන්න."))
             return
         }
-        append("☁️ AI එකෙන් අහනවා...")
+        append("☁️ AI එකෙන් අහනවා...", MUTED)
+        hud.state = 2
+        hud.label = "THINKING"
         Ai.ask(key, text) { ans ->
+            hud.state = 0
+            hud.label = "READY"
             when {
                 ans == null -> reply(Actions.Reply("AI එකට සම්බන්ධ වෙන්න බැරි වුණා"))
                 ans.startsWith("ERR:429") -> reply(Actions.Reply("AI limit එක ඉවරයි වගේ, පොඩ්ඩක් ඉඳලා ආයෙ try කරන්න. (${ans.removePrefix("ERR:")})"))
                 ans.startsWith("ERR:") -> reply(Actions.Reply("AI error: ${ans.removePrefix("ERR:")}"))
                 ans.startsWith("CMD:", ignoreCase = true) -> {
-                    val c = Router.route(ans.substring(4).trim())
+                    val line = ans.substring(4).trim()
+                    val c = Router.route(line)
                     if (c == Cmd.Unknown) {
                         reply(Actions.Reply("ඒක කරන්න මට බැරි වුණා"))
                     } else {
-                        append("☁️ → ${ans.substring(4).trim()}")
+                        append("☁️ → $line", MUTED)
                         actions.run(c) { reply(it) }
                     }
                 }
@@ -213,37 +357,156 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun askKey() {
-        val et = EditText(this).apply {
-            hint = "Gemini API key (AIza...)"
-            setSingleLine(true)
-            setText(prefs().getString("gemini_key", ""))
+    // ---------- voice ----------
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {
+            hud.level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Gemini API key")
-            .setMessage("aistudio.google.com/apikey එකෙන් free key එකක් ගන්න. Key එක save වෙන්නේ මේ phone එකේ විතරයි.")
-            .setView(et)
-            .setPositiveButton("Save") { _, _ ->
-                prefs().edit().putString("gemini_key", et.text.toString().trim()).apply()
-                append("🔑 Key එක save කළා. දැන් rules වලට තේරෙන්නැති දේවල් AI එකට යනවා.")
+
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {
+            hud.state = 2
+            hud.label = "THINKING"
+        }
+
+        override fun onError(error: Int) {
+            listening = false
+            hud.state = 0
+            hud.label = "READY"
+            live.text = ""
+            onVoiceError(error)
+        }
+
+        override fun onResults(results: Bundle?) {
+            listening = false
+            hud.state = 0
+            hud.label = "READY"
+            live.text = ""
+            val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            if (list.isNullOrEmpty()) {
+                onVoiceError(SpeechRecognizer.ERROR_NO_MATCH)
+                return
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            emptyTurns = 0
+            val pick = if (pending != null) list[0]
+            else (list.firstOrNull { Router.route(it) != Cmd.Unknown } ?: list[0])
+            handle(pick)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            live.text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    private fun errText(e: Int): String = when (e) {
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_SERVER ->
+            "Voice recognition එකට Internet/Google ප්‍රශ්නයක් (error $e). Offline speech pack එකක් download කරලා තියෙනවද බලන්න."
+        SpeechRecognizer.ERROR_AUDIO -> "Mic එකේ වැරැද්දක් (error $e)"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic permission එක දෙන්න (⚙ > Permissions)"
+        12, 13 -> "මේ භාෂාව voice recognition එකට support නෑ (error $e). 'සිං' බටන් එකෙන් English කරන්න."
+        else -> "Voice error $e"
+    }
+
+    private fun onVoiceError(e: Int) {
+        when (e) {
+            SpeechRecognizer.ERROR_CLIENT -> {}
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                if (pending != null) {
+                    pending = null
+                    append("⏱ කිසිවක් ඇහුණේ නෑ. අවලංගු කළා.", MUTED)
+                } else if (convo) {
+                    emptyTurns++
+                    if (emptyTurns >= 2) {
+                        convo = false
+                        updateConvoBtn()
+                        append("🔁 කිසිවක් ඇහුණේ නෑ, Conversation mode නැවැත්තුවා", MUTED)
+                    } else {
+                        ui.postDelayed({ if (resumed && !listening) startVoice() }, 300)
+                    }
+                } else {
+                    append("🎙 කිසිවක් ඇහුණේ නෑ", MUTED)
+                }
+            }
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                sr?.cancel()
+                append("🎙 Voice recognizer busy. ආයෙ try කරන්න.", MUTED)
+            }
+            else -> {
+                convo = false
+                pending = null
+                updateConvoBtn()
+                append(errText(e), MUTED)
+            }
+        }
     }
 
     private fun startVoice() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS), REQ_PERM
+            )
+            append("🎙 Mic permission දීලා ආයෙ රවුම touch කරන්න", MUTED)
+            return
+        }
+        if (ttsReady) tts.stop()
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            startVoiceIntent()
+            return
+        }
+        val r = sr ?: SpeechRecognizer.createSpeechRecognizer(this).also {
+            it.setRecognitionListener(listener)
+            sr = it
+        }
+        val lang = if (sinhalaMode) "si-LK" else "en-US"
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (sinhalaMode) "si-LK" else "en-US")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, if (sinhalaMode) "si-LK" else "en-US")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            // long sentences / messages: wait longer before deciding the speaker has finished
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
             if (!actions.online()) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        r.cancel()
+        listening = true
+        hud.state = 1
+        hud.label = "LISTENING"
+        live.text = ""
+        r.startListening(i)
+    }
+
+    private fun stopVoice() {
+        sr?.cancel()
+        listening = false
+        live.text = ""
+        if (hud.state == 1 || hud.state == 2) {
+            hud.state = 0
+            hud.label = "READY"
+        }
+    }
+
+    /** Fallback when no in-app recognizer exists: the Google speech popup. */
+    private fun startVoiceIntent() {
+        val lang = if (sinhalaMode) "si-LK" else "en-US"
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "JARVIS ට කියන්න...")
         }
         try {
             startActivityForResult(i, REQ_VOICE)
         } catch (e: ActivityNotFoundException) {
-            append("⚠️ Voice recognition app එකක් නෑ. Google app එක install කරලා තියෙනවද බලන්න.")
+            append("⚠️ Voice recognition app එකක් නෑ. Google app එක install කරලා තියෙනවද බලන්න.", MUTED)
         }
     }
 
@@ -253,12 +516,66 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         if (requestCode != REQ_VOICE || resultCode != RESULT_OK) return
         val list = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS) ?: return
         if (list.isEmpty()) return
-        // pick the first recognition candidate that JARVIS understands
-        val pick = list.firstOrNull { Router.route(it) != Cmd.Unknown } ?: list[0]
-        handle(pick)
+        handle(list.firstOrNull { Router.route(it) != Cmd.Unknown } ?: list[0])
+    }
+
+    // ---------- settings menu ----------
+
+    private fun openSettings(action: String, note: String? = null) {
+        try {
+            startActivity(Intent(action))
+            if (note != null) append(note, MUTED)
+        } catch (e: Exception) {
+            append("⚠️ Settings page එක open කරන්න බැරි වුණා. Phone Settings වලින් හොයාගන්න.", MUTED)
+        }
+    }
+
+    private fun openMenu() {
+        val items = arrayOf(
+            "🔔 WhatsApp messages කියවන්න (Notification access)",
+            "♿ Message auto-send (Accessibility)",
+            "🔊 Sinhala voice (TTS)",
+            "🔑 Gemini API key",
+            "🎙 Mic / Contacts permissions"
+        )
+        AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+            .setTitle("JARVIS settings")
+            .setItems(items) { _, which ->
+                val restricted = "ℹ️ Android 13+ වල 'Restricted setting' කියලා block වුණොත්: Phone Settings > Apps > JARVIS > ⋮ > Allow restricted settings, ආයෙ try කරන්න."
+                when (which) {
+                    0 -> openSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS, "JARVIS on කරන්න. $restricted")
+                    1 -> openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS, "Downloaded apps > JARVIS on කරන්න. $restricted")
+                    2 -> openSettings("com.android.settings.TTS_SETTINGS")
+                    3 -> askKey()
+                    4 -> requestPermissions(
+                        arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS), REQ_PERM
+                    )
+                }
+            }
+            .show()
+    }
+
+    private fun askKey() {
+        val prefs = getSharedPreferences("jarvis", MODE_PRIVATE)
+        val et = EditText(this).apply {
+            hint = "Gemini API key (AIza...)"
+            setSingleLine(true)
+            setText(prefs.getString("gemini_key", ""))
+        }
+        AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+            .setTitle("Gemini API key")
+            .setMessage("aistudio.google.com/apikey එකෙන් free key එකක් ගන්න. Key එක save වෙන්නේ මේ phone එකේ විතරයි.")
+            .setView(et)
+            .setPositiveButton("Save") { _, _ ->
+                prefs.edit().putString("gemini_key", et.text.toString().trim()).apply()
+                append("🔑 Key එක save කළා. දැන් rules වලට තේරෙන්නැති දේවල් AI එකට යනවා.", MUTED)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     override fun onDestroy() {
+        sr?.destroy()
         if (::tts.isInitialized) {
             tts.stop()
             tts.shutdown()

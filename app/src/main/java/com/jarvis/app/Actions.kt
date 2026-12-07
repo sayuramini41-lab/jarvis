@@ -10,7 +10,13 @@ import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.Manifest
+import android.app.RemoteInput
+import android.content.pm.PackageManager
 import android.os.BatteryManager
+import android.os.Bundle
+import android.provider.ContactsContract
+import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
 import android.provider.AlarmClock
@@ -116,6 +122,57 @@ class Actions(private val ctx: Context) {
         .replace("<![CDATA[", "").replace("]]>", "")
         .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
         .replace("&lt;", "<").replace("&gt;", ">")
+
+    /** 0771234567 / +94771234567 / 771234567 -> 94771234567 (wa.me format). */
+    private fun intl(raw: String): String {
+        val d = raw.filter { it.isDigit() }
+        return when {
+            d.startsWith("00") -> d.drop(2)
+            d.startsWith("0") -> "94" + d.drop(1)
+            d.length == 9 -> "94$d"
+            else -> d
+        }
+    }
+
+    private fun lookupContact(name: String): String? {
+        val q = name.trim()
+        if (q.isEmpty()) return null
+        var bestName: String? = null
+        var bestNum: String? = null
+        try {
+            ctx.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+                arrayOf("%$q%"), null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val n = c.getString(0) ?: continue
+                    val num = c.getString(1) ?: continue
+                    if (bestName == null || n.length < bestName!!.length) {
+                        bestName = n
+                        bestNum = num
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            return null
+        }
+        return bestNum
+    }
+
+    private fun listenerEnabled(): Boolean {
+        val s = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners") ?: ""
+        return s.contains(ctx.packageName)
+    }
+
+    private fun accessibilityEnabled(): Boolean {
+        val s = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+        return s.contains(ctx.packageName + "/")
+    }
 
     fun run(cmd: Cmd, done: (Reply) -> Unit) {
         when (cmd) {
@@ -338,10 +395,94 @@ class Actions(private val ctx: Context) {
                 }
             }
 
+            is Cmd.WaSend -> {
+                val raw = cmd.to.trim()
+                val text = cmd.text ?: ""
+                val number: String? = if (raw.count { it.isDigit() } >= 7) {
+                    intl(raw)
+                } else {
+                    if (ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                        done(Reply("Contacts permission එක දෙන්න. ⚙ මෙනු එකෙන් Permissions තෝරන්න"))
+                        return
+                    }
+                    lookupContact(raw)?.let { intl(it) }
+                }
+                if (number == null) {
+                    done(Reply("\"$raw\" කියලා contact එකක් හොයාගන්න බැරි වුණා. නම English අකුරෙන් contacts වල තියෙනවද බලන්න, නැත්නම් number එක කියන්න"))
+                    return
+                }
+                val auto = text.isNotEmpty() && accessibilityEnabled()
+                if (auto) AutoSend.arm()
+                val suffix = if (text.isNotEmpty()) "?text=" + Uri.encode(text) else ""
+                val uri = Uri.parse("https://wa.me/$number$suffix")
+                var ok = false
+                for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b", "")) {
+                    val i = Intent(Intent.ACTION_VIEW, uri)
+                    if (pkg.isNotEmpty()) i.setPackage(pkg)
+                    if (launch(i)) {
+                        ok = true
+                        break
+                    }
+                }
+                done(
+                    Reply(
+                        when {
+                            !ok -> "WhatsApp open කරන්න බැරි වුණා"
+                            auto -> "$raw ට message එක යවනවා"
+                            text.isNotEmpty() -> "$raw ගේ chat එක open කළා. Message එක ලියලා තියෙනවා, send බටන් එක ඔබන්න"
+                            else -> "$raw ගේ WhatsApp chat එක open කළා"
+                        }
+                    )
+                )
+            }
+
+            Cmd.WaRead -> {
+                if (!Inbox.connected && !listenerEnabled()) {
+                    launch(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    done(Reply("WhatsApp messages කියවන්න Notification access ඕනේ. JARVIS on කරන්න"))
+                    return
+                }
+                val m = Inbox.latest(3)
+                done(
+                    Reply(
+                        if (m.isEmpty()) "අලුත් WhatsApp message නෑ"
+                        else m.joinToString(". ") { "${it.sender} කිව්වා ${it.text}" }
+                    )
+                )
+            }
+
+            is Cmd.WaReply -> {
+                val text = cmd.text ?: ""
+                val m = Inbox.lastReplyable()
+                if (m == null || m.action == null) {
+                    done(Reply("Reply කරන්න පුළුවන් WhatsApp message එකක් නෑ"))
+                    return
+                }
+                if (text.isEmpty()) {
+                    done(Reply("Reply එකේ text එකක් නෑ"))
+                    return
+                }
+                try {
+                    val a = m.action!!
+                    val ri = a.remoteInputs
+                    val intent = Intent()
+                    val b = Bundle()
+                    b.putCharSequence(ri[0].resultKey, text)
+                    RemoteInput.addResultsToIntent(ri, intent, b)
+                    a.actionIntent.send(ctx, 0, intent)
+                    done(Reply("${m.sender} ට reply කළා: $text"))
+                } catch (e: Exception) {
+                    done(Reply("Reply කරන්න බැරි වුණා. Message එක notification එකෙන් ඉවත් වෙලා වෙන්න ඇති"))
+                }
+            }
+
+            Cmd.Bye -> done(Reply("ආයුබෝවන්!"))
+
             Cmd.Help -> done(
                 Reply(
                     "මට පුළුවන්: කැමරා, ටෝච්, Bluetooth/WiFi/Settings open කරන්න, බැටරිය, වෙලාව, දවස, volume, " +
                         "alarm, timer, call, YouTube search, Google search, Maps, app open කරන්න, කාලගුණය, news. " +
+                        "WhatsApp: 'whatsapp eke kamal ta hello kiyala yawanna', 'whatsapp message balanna', 'reply ok'. " +
                         "උදාහරණ: ටෝච් දාන්න. alarm 6:30 am. YouTube එකේ kandy dance search කරන්න. whatsapp open කරන්න."
                 )
             )
