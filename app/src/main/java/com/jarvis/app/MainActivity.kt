@@ -1,6 +1,7 @@
 package com.jarvis.app
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
@@ -118,6 +119,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 }
             }
         }, LinearLayout.LayoutParams(WRAP, dp(64)))
+        row2.addView(Button(this).apply {
+            text = "🔑"
+            setOnClickListener { askKey() }
+        }, LinearLayout.LayoutParams(WRAP, dp(64)))
         root.addView(row2, LinearLayout.LayoutParams(MATCH, WRAP))
 
         setContentView(root)
@@ -160,13 +165,71 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         handle(t)
     }
 
+    private fun prefs() = getSharedPreferences("jarvis", MODE_PRIVATE)
+
+    private fun reply(r: Actions.Reply) {
+        append("🤖 ${r.text}")
+        speak(r)
+    }
+
     private fun handle(text: String) {
         append("🗣 $text")
         val cmd = Router.route(text)
-        actions.run(cmd) { reply ->
-            append("🤖 ${reply.text}")
-            speak(reply)
+        if (cmd != Cmd.Unknown) {
+            actions.run(cmd) { reply(it) }
+            return
         }
+        askAi(text)
+    }
+
+    /** Offline rules did not understand -> online Gemini (if key + internet), else a polite fallback. */
+    private fun askAi(text: String) {
+        val key = prefs().getString("gemini_key", "") ?: ""
+        if (key.isEmpty()) {
+            reply(Actions.Reply("ඒක මට තේරුණේ නෑ. Online AI පාවිච්චි කරන්න 🔑 බටන් එකෙන් Gemini key එකක් දාන්න. නැත්නම් 'උදව්' කියන්න."))
+            return
+        }
+        if (!actions.online()) {
+            reply(Actions.Reply("ඒක මට තේරුණේ නෑ, Internet නැති නිසා AI එකට යන්නත් බෑ. 'උදව්' කියලා කියන්න, මට පුළුවන් දේවල් කියන්නම්."))
+            return
+        }
+        append("☁️ AI එකෙන් අහනවා...")
+        Ai.ask(key, text) { ans ->
+            when {
+                ans == null -> reply(Actions.Reply("AI එකට සම්බන්ධ වෙන්න බැරි වුණා"))
+                ans == "ERR:400" || ans == "ERR:403" -> reply(Actions.Reply("Gemini key එක වැරදියි වගේ. 🔑 බටන් එකෙන් ආයෙ දාන්න"))
+                ans == "ERR:429" -> reply(Actions.Reply("AI limit එක ඉවරයි වගේ, පොඩ්ඩක් ඉඳලා ආයෙ try කරන්න"))
+                ans.startsWith("ERR:") -> reply(Actions.Reply("AI එකෙන් වැරැද්දක් ආවා (${ans.removePrefix("ERR:")})"))
+                ans.startsWith("CMD:", ignoreCase = true) -> {
+                    val c = Router.route(ans.substring(4).trim())
+                    if (c == Cmd.Unknown) {
+                        reply(Actions.Reply("ඒක කරන්න මට බැරි වුණා"))
+                    } else {
+                        append("☁️ → ${ans.substring(4).trim()}")
+                        actions.run(c) { reply(it) }
+                    }
+                }
+                else -> reply(Actions.Reply(ans))
+            }
+        }
+    }
+
+    private fun askKey() {
+        val et = EditText(this).apply {
+            hint = "Gemini API key (AIza...)"
+            setSingleLine(true)
+            setText(prefs().getString("gemini_key", ""))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Gemini API key")
+            .setMessage("aistudio.google.com/apikey එකෙන් free key එකක් ගන්න. Key එක save වෙන්නේ මේ phone එකේ විතරයි.")
+            .setView(et)
+            .setPositiveButton("Save") { _, _ ->
+                prefs().edit().putString("gemini_key", et.text.toString().trim()).apply()
+                append("🔑 Key එක save කළා. දැන් rules වලට තේරෙන්නැති දේවල් AI එකට යනවා.")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun startVoice() {
@@ -175,6 +238,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (sinhalaMode) "si-LK" else "en-US")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, if (sinhalaMode) "si-LK" else "en-US")
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            if (!actions.online()) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "JARVIS ට කියන්න...")
         }
         try {

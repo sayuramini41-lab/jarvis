@@ -46,7 +46,7 @@ class Actions(private val ctx: Context) {
         false
     }
 
-    private fun online(): Boolean {
+    fun online(): Boolean {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
