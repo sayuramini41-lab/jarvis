@@ -96,8 +96,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             gravity = Gravity.CENTER_VERTICAL
         }
         row2.addView(Button(this).apply {
-            text = "🎤  කතා කරන්න"
-            textSize = 18f
+            text = "🎤"
+            textSize = 24f
             setOnClickListener { startVoice() }
         }, LinearLayout.LayoutParams(0, dp(64), 1f))
         langBtn = Button(this).apply {
@@ -197,9 +197,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         Ai.ask(key, text) { ans ->
             when {
                 ans == null -> reply(Actions.Reply("AI එකට සම්බන්ධ වෙන්න බැරි වුණා"))
-                ans == "ERR:400" || ans == "ERR:403" -> reply(Actions.Reply("Gemini key එක වැරදියි වගේ. 🔑 බටන් එකෙන් ආයෙ දාන්න"))
-                ans == "ERR:429" -> reply(Actions.Reply("AI limit එක ඉවරයි වගේ, පොඩ්ඩක් ඉඳලා ආයෙ try කරන්න"))
-                ans.startsWith("ERR:") -> reply(Actions.Reply("AI එකෙන් වැරැද්දක් ආවා (${ans.removePrefix("ERR:")})"))
+                ans.startsWith("ERR:429") -> reply(Actions.Reply("AI limit එක ඉවරයි වගේ, පොඩ්ඩක් ඉඳලා ආයෙ try කරන්න. (${ans.removePrefix("ERR:")})"))
+                ans.startsWith("ERR:") -> reply(Actions.Reply("AI error: ${ans.removePrefix("ERR:")}"))
                 ans.startsWith("CMD:", ignoreCase = true) -> {
                     val c = Router.route(ans.substring(4).trim())
                     if (c == Cmd.Unknown) {

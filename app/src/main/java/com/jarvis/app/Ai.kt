@@ -43,7 +43,7 @@ If you are not sure, answer briefly and say so."""
                                 .put("parts", JSONArray().put(JSONObject().put("text", text)))
                         )
                     )
-                    .put("generationConfig", JSONObject().put("maxOutputTokens", 1024))
+                    .put("generationConfig", JSONObject().put("maxOutputTokens", 2048))
                 val url = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
                 val c = URL(url).openConnection() as HttpURLConnection
                 c.requestMethod = "POST"
@@ -61,10 +61,20 @@ If you are not sure, answer briefly and say so."""
                     for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text"))
                     sb.toString().trim().ifEmpty { "ERR:empty" }
                 } else {
-                    "ERR:" + c.responseCode
+                    val err = try {
+                        c.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                    } catch (e: Exception) {
+                        ""
+                    }
+                    val msg = try {
+                        JSONObject(err).getJSONObject("error").optString("message")
+                    } catch (e: Exception) {
+                        err
+                    }
+                    "ERR:" + c.responseCode + " " + msg.take(160)
                 }
             } catch (e: Exception) {
-                null
+                "ERR:" + e.javaClass.simpleName + " " + (e.message ?: "").take(120)
             }
             android.os.Handler(android.os.Looper.getMainLooper()).post { done(result) }
         }
